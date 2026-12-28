@@ -1,0 +1,154 @@
+# The checks havenmessenger/interop runs on GitHub, on one Linux machine of the same size. No secret, no variable, no context
+# and no cache: every job starts from a fresh machine.
+version: 2.1
+
+executors:
+  linux:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+
+commands:
+  rust:
+    description: The toolchain that rust-toolchain.toml names, from a pinned rustup.
+    steps:
+      - run:
+          name: install the pinned toolchain
+          command: |
+            cd "$(mktemp -d)"
+            curl -fsSLO https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+            echo "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  rustup-init" | sha256sum --check --strict
+            chmod +x rustup-init
+            ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+            echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+            cd - > /dev/null
+            "$HOME/.cargo/bin/rustup" toolchain install
+            "$HOME/.cargo/bin/cargo" --version
+
+jobs:
+  check:
+    executor: linux
+    steps:
+      - checkout
+      - rust
+      - run:
+          name: manifest-purity (guard 1)
+          command: |
+            python3 scripts/check_manifest_purity.py --self-test
+            python3 scripts/check_manifest_purity.py
+      - run: {name: one-way-dep (guard 3), command: python3 scripts/check_one_way_dep.py}
+      - run: {name: tell-scan (guard 4), command: python3 scripts/check_tell_scan.py}
+      - run: {name: public-comment-hygiene (guard 5), command: python3 scripts/check_public_comment_hygiene.py}
+      - run: {name: fmt, command: cargo fmt --all -- --check}
+      - run: {name: clippy, command: cargo clippy --lib --bins -- -D warnings}
+      - run: {name: test, command: cargo test --no-default-features, no_output_timeout: 20m}
+
+  secrets:
+    executor: linux
+    environment:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - checkout
+      - run:
+          name: install gitleaks
+          command: |
+            archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+            curl -fsSL -o "/tmp/$archive" \
+              "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+            echo "${GITLEAKS_SHA256}  /tmp/$archive" | sha256sum --check --strict
+            tar -xzf "/tmp/$archive" -C /tmp gitleaks
+      - run: {name: gitleaks, command: /tmp/gitleaks detect --source . --no-git --redact --no-banner --config .gitleaks.toml}
+
+  advisories:
+    executor: linux
+    steps:
+      - checkout
+      - rust
+      - run:
+          name: cargo-deny advisories
+          no_output_timeout: 20m
+          command: |
+            cargo install cargo-deny --locked --version 0.20.2
+            cargo deny --locked --workspace check -D unknown-advisory -D advisory-not-detected advisories
+            cargo deny --locked --manifest-path tools/vc-vectors-xcheck/Cargo.toml \
+              check -D unknown-advisory -D advisory-not-detected advisories
+      - run:
+          name: ignore conditions
+          command: |
+            python3 scripts/check_advisory_conditions.py --self-test
+            python3 scripts/check_advisory_conditions.py --offline
+            python3 scripts/check_advisory_conditions.py --offline \
+              --deny tools/vc-vectors-xcheck/deny.toml --lock tools/vc-vectors-xcheck/Cargo.lock
+      - run:
+          name: git-pin advisories
+          command: |
+            git clone --depth 1 https://github.com/rustsec/advisory-db /tmp/advisory-db
+            python3 scripts/check_git_pin_advisories.py --selftest
+            python3 scripts/check_git_pin_advisories.py --db /tmp/advisory-db
+
+  commit-messages:
+    executor: linux
+    steps:
+      - checkout
+      - run:
+          name: commit-message-hygiene self-test
+          command: python3 scripts/check_commit_message_hygiene.py --self-test
+      - run: {name: status-page self-test, command: python3 scripts/render_status_page.py --self-test}
+      - run:
+          name: commit-message-hygiene (guard 6)
+          command: PRE_COMMIT_FROM_REF="" PRE_COMMIT_TO_REF="$CIRCLE_SHA1" python3 scripts/check_commit_message_hygiene.py
+
+  browser:
+    executor: linux
+    steps:
+      - checkout
+      - rust
+      - run: {name: add the wasm32 target to the pinned toolchain, command: rustup target add wasm32-unknown-unknown}
+      - run:
+          name: check for wasm32
+          command: cargo check -p mimi-core --lib --locked --target wasm32-unknown-unknown --features browser-js
+
+  spec-profile:
+    executor: linux
+    steps:
+      - checkout
+      - rust
+      - run: {name: test --all-features, command: cargo test --all-features, no_output_timeout: 20m}
+
+  feature-exclusion-proof:
+    executor: linux
+    steps:
+      - checkout
+      - rust
+      - run:
+          name: external-ops absent from the resolved default feature set
+          command: |
+            cargo tree --no-default-features -e features > /tmp/tree.txt
+            if grep "external-ops" /tmp/tree.txt; then
+              echo "external-ops resolved into the default feature set - structural exclusion broken"
+              exit 1
+            fi
+      - run:
+          name: build the default test binary (no external-ops)
+          command: cargo test --no-default-features --no-run --message-format=json -p mimi-core > /tmp/build.json
+          no_output_timeout: 20m
+      - run:
+          name: the capability-proof symbols are absent from it
+          command: |
+            BIN=$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "mimi_core"
+                                and .target.kind == ["lib"]) | .executable' /tmp/build.json)
+            test -n "$BIN"
+            for SYM in \
+              spec_profile_external_commit_join_works_against_real_openmls \
+              spec_profile_external_remove_proposal_is_validated_and_staged_by_real_openmls; do
+              if strings "$BIN" | grep "$SYM"; then
+                echo "$SYM found in the default test binary - structural exclusion broken"
+                exit 1
+              fi
+            done
+            echo "both capability-proof symbols are absent from the default test binary"
+
+workflows:
+  ci:
+    jobs: [check, secrets, advisories, commit-messages, browser, spec-profile, feature-exclusion-proof]

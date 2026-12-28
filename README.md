@@ -1,3 +1,5 @@
+A throwaway copy of havenmessenger/interop for trying a CI service. Nothing depends on it.
+
 # Haven Interop
 
 Making secure-messaging protocols interoperable - part of
